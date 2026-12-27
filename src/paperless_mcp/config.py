@@ -147,6 +147,8 @@ class Settings:
     readonly: bool = False
     enable_delete: bool = False
     max_file_bytes: int = 25_000_000
+    enable_url_upload: bool = False
+    url_max_bytes: int = 100 * 1024 * 1024
     verify_ssl: bool = True
     request_timeout: float = 30.0
     name_cache_ttl: float = 300.0
@@ -156,6 +158,11 @@ class Settings:
     def expose_writes(self) -> bool:
         """Whether create/update tools should be registered."""
         return not self.readonly
+
+    @property
+    def expose_url_upload(self) -> bool:
+        """Whether ``upload_document_from_url`` should be registered."""
+        return not self.readonly and self.enable_url_upload
 
     @property
     def expose_deletes(self) -> bool:
@@ -209,6 +216,12 @@ _ENABLE_DELETE: Final = _EnvSetting(
 _MAX_FILE_BYTES: Final = _EnvSetting(
     "max_file_bytes", "PAPERLESS_MCP_MAX_FILE_BYTES", _parse_int, 25_000_000
 )
+_ENABLE_URL_UPLOAD: Final = _EnvSetting(
+    "enable_url_upload", "PAPERLESS_MCP_ENABLE_URL_UPLOAD", _parse_bool, False
+)
+_URL_MAX_BYTES: Final = _EnvSetting(
+    "url_max_bytes", "PAPERLESS_MCP_URL_MAX_BYTES", _parse_int, 100 * 1024 * 1024
+)
 _VERIFY_SSL: Final = _EnvSetting("verify_ssl", "PAPERLESS_MCP_VERIFY_SSL", _parse_bool, True)
 _REQUEST_TIMEOUT: Final = _EnvSetting(
     "request_timeout", "PAPERLESS_MCP_TIMEOUT", _parse_float, 30.0
@@ -231,6 +244,8 @@ _ENV_SETTINGS: Final[tuple[_EnvSetting[Any], ...]] = (
     _READONLY,
     _ENABLE_DELETE,
     _MAX_FILE_BYTES,
+    _ENABLE_URL_UPLOAD,
+    _URL_MAX_BYTES,
     _VERIFY_SSL,
     _REQUEST_TIMEOUT,
     _NAME_CACHE_TTL,
@@ -266,6 +281,8 @@ def _validate(settings: Settings) -> None:
         raise ConfigError(f"PAPERLESS_MCP_PORT must be 0-65535, got {settings.port}")
     if settings.max_file_bytes <= 0:
         raise ConfigError("PAPERLESS_MCP_MAX_FILE_BYTES must be positive")
+    if settings.url_max_bytes <= 0:
+        raise ConfigError("PAPERLESS_MCP_URL_MAX_BYTES must be positive")
     if settings.request_timeout <= 0:
         raise ConfigError("PAPERLESS_MCP_TIMEOUT must be positive")
     if settings.name_cache_ttl < 0:
@@ -298,6 +315,8 @@ def load_settings(overrides: Mapping[str, object] | None = None) -> Settings:
         readonly=_READONLY.value(over),
         enable_delete=_ENABLE_DELETE.value(over),
         max_file_bytes=_MAX_FILE_BYTES.value(over),
+        enable_url_upload=_ENABLE_URL_UPLOAD.value(over),
+        url_max_bytes=_URL_MAX_BYTES.value(over),
         verify_ssl=_VERIFY_SSL.value(over),
         request_timeout=_REQUEST_TIMEOUT.value(over),
         name_cache_ttl=_NAME_CACHE_TTL.value(over),

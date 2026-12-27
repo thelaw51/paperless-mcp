@@ -23,7 +23,7 @@ from __future__ import annotations
 import functools
 import operator
 from collections.abc import Awaitable, Callable, Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import reduce
 from types import NoneType, UnionType
 from typing import (
@@ -130,6 +130,16 @@ def write_tool(fn: ToolFunc, *, destructive: bool, idempotent: bool) -> ToolSpec
         ),
         "write",
     )
+
+
+def open_world(spec: ToolSpec) -> ToolSpec:
+    """Mark *spec* as reaching beyond the configured Paperless instance.
+
+    Only ``upload_document_from_url`` needs it: it fetches an arbitrary public
+    URL, which is exactly the open-ended interaction ``openWorldHint`` exists to
+    advertise.
+    """
+    return replace(spec, annotations=spec.annotations.model_copy(update={"open_world_hint": True}))
 
 
 def delete_tool(fn: ToolFunc) -> ToolSpec:

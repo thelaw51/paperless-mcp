@@ -279,6 +279,8 @@ def test_vars_aliases_the_namespace_so_the_overrides_must_be_a_copy() -> None:
         ("PAPERLESS_MCP_TIMEOUT", "fast", "must be a number"),
         ("PAPERLESS_MCP_TIMEOUT", "0", "TIMEOUT must be positive"),
         ("PAPERLESS_MCP_MAX_FILE_BYTES", "0", "MAX_FILE_BYTES must be positive"),
+        ("PAPERLESS_MCP_URL_MAX_BYTES", "0", "URL_MAX_BYTES must be positive"),
+        ("PAPERLESS_MCP_ENABLE_URL_UPLOAD", "maybe", "must be a boolean"),
         ("PAPERLESS_MCP_NAME_CACHE_TTL", "-1", "must not be negative"),
         ("PAPERLESS_MCP_LOG_LEVEL", "chatty", "Unknown log level"),
         ("PAPERLESS_MCP_READONLY", "maybe", "must be a boolean"),

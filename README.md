@@ -117,6 +117,7 @@ the caller, not a human clicking through a UI:
   | `upstream_error` | Paperless answered with something unexpected: a non-JSON body, invalid JSON, or an unhandled status. |
   | `file_too_large` | The file exceeds `PAPERLESS_MCP_MAX_FILE_BYTES`; the result also reports `size_bytes` and `max_bytes`. |
   | `unsupported_media_type` | Paperless answered a thumbnail request with something that is not an image. |
+  | `url_not_allowed`, `blocked_address`, `too_many_redirects`, `download_timeout`, `download_failed`, `not_a_pdf`, `duplicate` | `upload_document_from_url` refused or could not fetch the URL, or Paperless already has the file; nothing was uploaded. |
   | `unsupported_filter_rule` | A saved view filters on rule types this server cannot translate, so running it would return more documents than the view selects. |
 
   An argument the JSON schema itself rejects — an enum value that does not exist — is
@@ -332,6 +333,8 @@ with `--env-file`) and never overwrites variables the MCP client already set.
 | `PAPERLESS_MCP_READONLY` | `--readonly` | `false` | If true: hide every write/delete tool |
 | `PAPERLESS_MCP_ENABLE_DELETE` | `--enable-delete` | `false` | If true: expose delete tools |
 | `PAPERLESS_MCP_MAX_FILE_BYTES` | `--max-file-bytes` | `25000000` | Cap for file/thumbnail payloads |
+| `PAPERLESS_MCP_ENABLE_URL_UPLOAD` | — | `false` | Register `upload_document_from_url` (needs writes on) |
+| `PAPERLESS_MCP_URL_MAX_BYTES` | — | `104857600` | Largest PDF `upload_document_from_url` downloads |
 | `PAPERLESS_MCP_VERIFY_SSL` | `--no-verify-ssl` | `true` | TLS certificate verification |
 | `PAPERLESS_MCP_TIMEOUT` | `--timeout` | `30` | Per-request HTTP timeout, seconds |
 | `PAPERLESS_MCP_NAME_CACHE_TTL` | `--name-cache-ttl` | `300` | Lifetime of the ID→name snapshot, seconds (`0`: forever) |
@@ -464,6 +467,16 @@ Notes on semantics:
   `archive_serial_number`) to unset foreign keys. Setting and clearing the
   same field in one call is rejected — including when the value came in as a
   name. Use `bulk_edit_documents` to add or remove individual tags.
+- `upload_document_from_url` (opt-in, `PAPERLESS_MCP_ENABLE_URL_UPLOAD=true`) has the
+  server download a PDF itself and then upload it like `upload_document`. It is the only
+  tool that reaches outside Paperless, so it is guarded: https on port 443 only, no
+  credentials in the URL, and every resolved address (on every redirect) must be public:
+  loopback, private, link-local, CGNAT, multicast, ULA and IPv4-embedding IPv6 ranges are
+  refused, and the socket connects to the address that was checked. The request is a bare
+  GET with no cookies or auth, through a client separate from the Paperless one. Limits:
+  5 redirects, 10 s connect, 30 s read, 120 s overall, `PAPERLESS_MCP_URL_MAX_BYTES`. The
+  bytes must be a PDF (`%PDF-` header, `%%EOF` trailer). A file whose SHA-256 matches a
+  document the token can see is refused as `duplicate` before upload.
 - `upload_document` queues a file for consumption and returns a task UUID to
   poll with `get_task`. Pass `poll=true` to have the server do the waiting
   instead: the call then blocks until the consumer is done and answers with the

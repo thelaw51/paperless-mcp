@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import base64
 import binascii
+import hashlib
+import logging
 from functools import partial
 from typing import Any, Final
 
@@ -22,6 +24,7 @@ from ..formatting import (
     format_task,
 )
 from ..names import cached_custom_fields
+from . import _url_fetch
 from ._arguments import (
     DOCUMENT_PROJECTIONS,
     ClearableDocumentField,
@@ -34,14 +37,17 @@ from ._dates import parse_date, parse_datetime
 from ._errors import ToolInputError, ToolResultError, translate_error
 from ._master_data import apply_values
 from ._paging import MAX_PAGE_LIMIT, local_page, named_page, page_result, paginate
-from ._registry import delete_tool, read_tool, register_tools, write_tool
-from ._relations import resolve_assignment, resolve_tags
+from ._registry import delete_tool, open_world, read_tool, register_tools, write_tool
+from ._relations import Assignment, resolve_assignment, resolve_tags
 from ._task_polling import (
     MAX_POLL_TIMEOUT_SECONDS,
     task_document_id,
     task_status,
     wait_for_task,
 )
+from ._url_fetch import FetchLimits
+
+log = logging.getLogger(__name__)
 
 _IMAGE_FORMATS: dict[str, str] = {
     "image/webp": "webp",
@@ -521,11 +527,7 @@ async def upload_document(
     is ``failure``, which most often means Paperless rejected the file as a
     duplicate of a document it already has.
     """
-    if poll and not 1 <= poll_timeout_seconds <= MAX_POLL_TIMEOUT_SECONDS:
-        raise ToolInputError(
-            "poll_timeout_seconds must be between 1 and "
-            f"{MAX_POLL_TIMEOUT_SECONDS}, got {poll_timeout_seconds}"
-        )
+    _check_poll_timeout(poll, poll_timeout_seconds)
     paperless = await get_client(ctx)
     try:
         content = base64.b64decode(content_base64, validate=True)
@@ -534,6 +536,53 @@ async def upload_document(
     if not content:
         raise ToolInputError("content_base64 decoded to an empty file")
 
+    assigned, tags = await _resolve_upload_fields(
+        ctx,
+        correspondent_id=correspondent_id,
+        correspondent_name=correspondent_name,
+        document_type_id=document_type_id,
+        document_type_name=document_type_name,
+        storage_path_id=storage_path_id,
+        storage_path_name=storage_path_name,
+        tag_ids=tag_ids,
+        tag_names=tag_names,
+    )
+    return await _queue_upload(
+        ctx,
+        paperless,
+        content=content,
+        filename=filename,
+        title=title,
+        assigned=assigned,
+        tag_ids=tags,
+        archive_serial_number=archive_serial_number,
+        created=created,
+        poll=poll,
+        poll_timeout_seconds=poll_timeout_seconds,
+    )
+
+
+def _check_poll_timeout(poll: bool, poll_timeout_seconds: int) -> None:
+    if poll and not 1 <= poll_timeout_seconds <= MAX_POLL_TIMEOUT_SECONDS:
+        raise ToolInputError(
+            "poll_timeout_seconds must be between 1 and "
+            f"{MAX_POLL_TIMEOUT_SECONDS}, got {poll_timeout_seconds}"
+        )
+
+
+async def _resolve_upload_fields(
+    ctx: ToolContext,
+    *,
+    correspondent_id: int | None,
+    correspondent_name: str | None,
+    document_type_id: int | None,
+    document_type_name: str | None,
+    storage_path_id: int | None,
+    storage_path_name: str | None,
+    tag_ids: list[int] | None,
+    tag_names: list[str] | None,
+) -> tuple[Assignment, list[int] | None]:
+    """Apply the name/ID rules both upload tools share."""
     assigned = await resolve_assignment(
         ctx,
         correspondent_id=correspondent_id,
@@ -543,10 +592,28 @@ async def upload_document(
         storage_path_id=storage_path_id,
         storage_path_name=storage_path_name,
     )
-    tag_ids = await resolve_tags(
+    tags = await resolve_tags(
         ctx, pks=tag_ids, names=tag_names, id_field="tag_ids", name_field="tag_names"
     )
+    return assigned, tags
 
+
+async def _queue_upload(
+    ctx: ToolContext,
+    paperless: Any,
+    *,
+    content: bytes,
+    filename: str,
+    title: str | None,
+    assigned: Assignment,
+    tag_ids: list[int] | None,
+    archive_serial_number: int | None,
+    created: str | None,
+    poll: bool,
+    poll_timeout_seconds: int,
+    extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Hand *content* to the consume queue and, with *poll*, wait for the result."""
     draft = paperless.documents.create(
         document=content,
         filename=filename,
@@ -559,7 +626,12 @@ async def upload_document(
         created=parse_datetime(created, field="created") if created is not None else None,
     )
     task_uuid = await paperless.documents.save(draft)
-    queued = {"task_uuid": task_uuid, "filename": filename, "size_bytes": len(content)}
+    queued: dict[str, Any] = {
+        "task_uuid": task_uuid,
+        "filename": filename,
+        "size_bytes": len(content),
+        **(extra or {}),
+    }
     if not poll:
         return queued
 
@@ -579,6 +651,115 @@ async def upload_document(
         "timed_out": timed_out,
         "task": format_task(task, names) if task is not None else None,
     }
+
+
+async def upload_document_from_url(
+    ctx: ToolContext,
+    url: str,
+    title: str | None = None,
+    correspondent_id: int | None = None,
+    correspondent_name: str | None = None,
+    document_type_id: int | None = None,
+    document_type_name: str | None = None,
+    storage_path_id: int | None = None,
+    storage_path_name: str | None = None,
+    tag_ids: list[int] | None = None,
+    tag_names: list[str] | None = None,
+    archive_serial_number: int | None = None,
+    created: str | None = None,
+    poll: bool = False,
+    poll_timeout_seconds: int = 30,
+) -> dict[str, Any]:
+    """Download a PDF from a public https URL and upload it into Paperless.
+
+    The server fetches ``url`` itself, so use this instead of
+    ``upload_document`` whenever the file is on the web: the bytes never
+    pass through the conversation. Only ``https://`` URLs on the default
+    port are accepted, and only hosts that resolve to public internet
+    addresses (redirects are followed, up to a limit, under the same
+    rules). The file must really be a PDF and fit the server's size
+    limit. Nothing but a plain GET with no cookies or credentials is sent
+    to the site.
+
+    Every other argument works exactly as on ``upload_document``:
+    correspondent, document type, storage path and tags take a name or an
+    ID (names that match nothing are rejected, never created), ``created``
+    is an ISO date, and ``poll=True`` waits for consumption and returns
+    the new ``document_id``.
+
+    If Paperless already holds a document with the same content (by
+    checksum), nothing is uploaded and the result is an error with code
+    ``duplicate`` and the existing ``document_id``. Other refusals come
+    back as ``url_not_allowed``, ``blocked_address``,
+    ``too_many_redirects``, ``download_timeout``, ``download_failed``,
+    ``file_too_large`` or ``not_a_pdf``, each with a ``detail`` saying
+    why; none of them uploads anything.
+    """
+    _check_poll_timeout(poll, poll_timeout_seconds)
+    if created is not None:
+        # Validate before the download, not after a 100 MB transfer.
+        parse_datetime(created, field="created")
+    assigned, tags = await _resolve_upload_fields(
+        ctx,
+        correspondent_id=correspondent_id,
+        correspondent_name=correspondent_name,
+        document_type_id=document_type_id,
+        document_type_name=document_type_name,
+        storage_path_id=storage_path_id,
+        storage_path_name=storage_path_name,
+        tag_ids=tag_ids,
+        tag_names=tag_names,
+    )
+    cfg = get_settings(ctx)
+    fetched = await _url_fetch.fetch_pdf(url, FetchLimits(max_bytes=cfg.url_max_bytes))
+    sha256 = hashlib.sha256(fetched.content).hexdigest()
+
+    paperless = await get_client(ctx)
+    existing, _total = await paginate(
+        paperless.documents, {"checksum__iexact": sha256}, offset=0, limit=1
+    )
+    if existing:
+        duplicate = existing[0]
+        log.info("url upload: duplicate of document %s, not uploaded", duplicate.id)
+        raise ToolResultError(
+            "duplicate",
+            f"Paperless already has this file as document {duplicate.id}; nothing was uploaded.",
+            document_id=duplicate.id,
+            title=duplicate.title,
+            sha256=sha256,
+        )
+
+    result = await _queue_upload(
+        ctx,
+        paperless,
+        content=fetched.content,
+        filename=fetched.filename,
+        title=title,
+        assigned=assigned,
+        tag_ids=tags,
+        archive_serial_number=archive_serial_number,
+        created=created,
+        poll=poll,
+        poll_timeout_seconds=poll_timeout_seconds,
+        extra={"source_host": fetched.host, "sha256": sha256},
+    )
+    # A duplicate the checksum lookup could not see (in the trash, or not shared
+    # with this user) fails the consume task when Paperless is set to reject
+    # duplicates. Surface it with the same code as the pre-check.
+    task = result.get("task")
+    result_data = task.get("result_data") if isinstance(task, dict) else None
+    if isinstance(result_data, dict) and result_data.get("duplicate_of") is not None:
+        return {
+            **result,
+            "error": "duplicate",
+            "detail": (
+                "Paperless rejected the file as a duplicate of document "
+                f"{result_data['duplicate_of']}."
+            ),
+            "duplicate_of": result_data["duplicate_of"],
+            "duplicate_in_trash": result_data.get("duplicate_in_trash"),
+        }
+    return result
 
 
 async def update_document(
@@ -700,6 +881,15 @@ def register(mcp: MCPServer, settings: Settings) -> None:
             read_tool(get_document_thumbnail),
             read_tool(get_next_asn),
             write_tool(upload_document, destructive=False, idempotent=False),
+            *(
+                [
+                    open_world(
+                        write_tool(upload_document_from_url, destructive=False, idempotent=False)
+                    )
+                ]
+                if settings.expose_url_upload
+                else []
+            ),
             write_tool(update_document, destructive=True, idempotent=True),
             write_tool(add_document_note, destructive=False, idempotent=False),
             delete_tool(delete_document),
